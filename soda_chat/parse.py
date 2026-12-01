@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 THINK_TAG = r"(?:thinking|think|[A-Za-z]*_think)"
-_THINK_BLOCK = re.compile(rf"<(?P<tag>{THINK_TAG})\s*>(?P<body>.*?)</(?P=tag)\s*>", re.DOTALL | re.IGNORECASE)
-_THINK_OPEN = re.compile(rf"<(?P<tag>{THINK_TAG})\s*>", re.IGNORECASE)
-_THINK_CLOSE = re.compile(rf"</(?P<tag>{THINK_TAG})\s*>", re.IGNORECASE)
+_THINK_MARKER = re.compile(rf"<(?P<closing>/)?(?P<tag>{THINK_TAG})\s*>", re.IGNORECASE)
 _IMAGE = re.compile(r"<image\s*>(?P<body>.*?)(?:</image\s*>|\Z)", re.DOTALL | re.IGNORECASE)
+_THINK_OR_IMAGE = re.compile(rf"{_THINK_MARKER.pattern}|{_IMAGE.pattern}", re.DOTALL | re.IGNORECASE)
 _IMAGES_WRAPPER = re.compile(r"</?images\s*>", re.IGNORECASE)
 _SIZE = re.compile(r"(\d{2,5})\s*[xX×*＊]\s*(\d{2,5})")
 _BLANK_RUNS = re.compile(r"\n[ \t]*(?:\n[ \t]*){2,}")
@@ -35,28 +37,51 @@ def parse_size(raw: str | None) -> tuple[dict[str, int] | None, str | None]:
     return {"width": width, "height": height}, None
 
 
-def strip_thinking(text: str) -> tuple[str, list[str]]:
-    """Remove think blocks; a leading close tag without an opener marks everything before it."""
+def _thought_end(text: str, opening: re.Match[str]) -> tuple[int, int]:
+    """Find the matching close, including when a draft quotes its own reasoning tags."""
+    tag = opening["tag"].lower()
+    depth = 1
+    for marker in _THINK_MARKER.finditer(text, opening.end()):
+        if marker["tag"].lower() == tag:
+            depth += -1 if marker["closing"] else 1
+            if depth == 0:
+                return marker.span()
+    return len(text), len(text)
+
+
+def _thinking_spans(text: str, marker: re.Pattern[str]) -> Iterator[tuple[int, int, str]]:
+    cursor = 0
+    seen_thought = False
+    while match := marker.search(text, cursor):
+        cursor = match.end()
+        if not match["tag"]:
+            continue
+        if not match["closing"]:
+            body_end, cursor = _thought_end(text, match)
+            yield match.start(), cursor, text[match.end() : body_end].strip()
+        elif not seen_thought:
+            # Some models omit the opening think tag.
+            yield 0, cursor, text[:match.start()].strip()
+        seen_thought = True
+
+
+def strip_thinking(text: str, *, keep_image_fields: bool = False) -> tuple[str, list[str]]:
+    """Separate reasoning; card parsing keeps per-image fields, while history drops them."""
+    content: list[str] = []
     thoughts: list[str] = []
-    close = _THINK_CLOSE.search(text)
-    opener = _THINK_OPEN.search(text)
-    if close and (not opener or opener.start() > close.start()):
-        thoughts.append(text[: close.start()].strip())
-        text = text[close.end() :]
-
-    def keep(match: re.Match[str]) -> str:
-        thoughts.append(match["body"].strip())
-        return ""
-
-    text = _THINK_BLOCK.sub(keep, text)
-    opener = _THINK_OPEN.search(text)
-    if opener:  # unfinished stream: the rest is still thinking
-        thoughts.append(text[opener.end() :].strip())
-        text = text[: opener.start()]
-    return text, [t for t in thoughts if t]
+    cursor = 0
+    marker = _THINK_OR_IMAGE if keep_image_fields else _THINK_MARKER
+    for start, end, thought in _thinking_spans(text, marker):
+        content.append(text[cursor:start])
+        cursor = end
+        if thought:
+            thoughts.append(thought)
+    content.append(text[cursor:])
+    return "".join(content), thoughts
 
 
 def parse_reply(text: str, *, finished: bool = True) -> dict[str, Any]:
+    text, thoughts = strip_thinking(text, keep_image_fields=True)
     warnings: list[str] = []
     images: list[dict[str, Any]] = []
     image_spans: list[tuple[int, int]] = []
@@ -89,7 +114,7 @@ def parse_reply(text: str, *, finished: bool = True) -> dict[str, Any]:
     rest = text
     for start, end in reversed(image_spans):
         rest = rest[:start] + rest[end:]
-    rest, thoughts = strip_thinking(_IMAGES_WRAPPER.sub("", rest))
+    rest = _IMAGES_WRAPPER.sub("", rest)
     return {
         "text": _BLANK_RUNS.sub("\n\n", rest).strip(),
         "thinking": thoughts,
@@ -100,5 +125,33 @@ def parse_reply(text: str, *, finished: bool = True) -> dict[str, Any]:
 
 def history_text(reply: str) -> str:
     """Assistant reply as context for later turns: thinking removed, image blocks kept."""
-    text, _ = strip_thinking(reply)
+    text, _ = strip_thinking(reply, keep_image_fields=True)
+    text = _IMAGE.sub(lambda card: strip_thinking(card[0])[0], text)
     return _BLANK_RUNS.sub("\n\n", text).strip()
+
+
+def hide_legacy_drafts(reply: str, parsed: dict[str, Any]) -> None:
+    """Project old parse snapshots without changing saved card contents or editing indices."""
+    images = parsed.get("images")
+    if not isinstance(images, list) or not images:
+        return
+    legacy = list(_IMAGE.finditer(reply))
+    if len(legacy) != len(images):
+        return
+    spans = list(_thinking_spans(reply, _THINK_OR_IMAGE))
+    hidden = {
+        index
+        for index, match in enumerate(legacy)
+        if any(start <= match.start() and match.end() <= end for start, end, _ in spans)
+    }
+    if not hidden:
+        return
+    # Require the legacy parser's original order, indices and raw fields before hiding a card.
+    for index, (match, image) in enumerate(zip(legacy, images, strict=True)):
+        original = _field(match["body"], "prompts|prompt") or ""
+        if not isinstance(image, dict) or image.get("index") != index or image.get("prompt_raw") != original:
+            return
+    kept = [image for index, image in enumerate(images) if index not in hidden]
+    fresh = parse_reply(reply)
+    if len(kept) == len(fresh["images"]):
+        parsed.update(images=kept, text=fresh["text"], thinking=fresh["thinking"])

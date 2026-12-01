@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from threading import RLock
 from typing import TYPE_CHECKING, Any
 
-from .parse import history_text
+from .parse import hide_legacy_drafts, history_text
 from .storage import check_id, new_id, read_json, write_json
 
 if TYPE_CHECKING:
@@ -45,10 +45,17 @@ class SessionStore:
                 )
         return sorted(items, key=lambda item: item["updated"], reverse=True)
 
-    def get(self, session_id: str) -> dict[str, Any]:
+    def _read(self, session_id: str) -> dict[str, Any]:
         session = read_json(self._path(session_id), None)
         if not session:
             raise KeyError("对话不存在")
+        return session
+
+    def get(self, session_id: str) -> dict[str, Any]:
+        session = self._read(session_id)
+        for turn in session["turns"]:
+            if isinstance(turn.get("reply"), str) and isinstance(turn.get("parsed"), dict):
+                hide_legacy_drafts(turn["reply"], turn["parsed"])
         return session
 
     def get_or_create(self, session_id: str, first_input: str) -> dict[str, Any]:
@@ -72,7 +79,7 @@ class SessionStore:
 
     def update_prompt(self, session_id: str, turn_id: str, index: int, prompt: str) -> None:
         with self._lock:
-            session = self.get(session_id)
+            session = self._read(session_id)
             for turn in session["turns"]:
                 if turn["id"] == turn_id:
                     images = turn["parsed"]["images"]
