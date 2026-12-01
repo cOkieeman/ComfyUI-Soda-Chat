@@ -59,6 +59,35 @@ def test_truncated_image_is_flagged() -> None:
     assert streaming["images"][0]["warnings"] == []
 
 
+def test_image_drafts_in_thinking_are_not_cards() -> None:
+    draft = "<image><prompts>draft</prompts></image>"
+    thinking = f"consider {draft} and <think>an alternative</think> then {draft}"
+    final = "<image><scene_think>framing</scene_think><prompts>final</prompts></image>"
+    parsed = parse_reply(f"Before.<think>{thinking}</think>After.{final}Done.")
+    assert parsed["text"] == "Before.After.Done."
+    assert parsed["thinking"] == [thinking]
+    assert [(card["prompt"], card["think"]) for card in parsed["images"]] == [("final", "framing")]
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_unclosed_thinking_keeps_draft_images_hidden(*, finished: bool) -> None:
+    draft = "<image><prompts>draft</prompts></image>"
+    parsed = parse_reply(f"Intro.<thinking>{draft}", finished=finished)
+    assert parsed["text"] == "Intro."
+    assert parsed["thinking"] == [draft]
+    assert parsed["images"] == []
+
+
+def test_orphan_think_close_hides_only_the_prefix() -> None:
+    draft = "<image><scene_think>framing</scene_think><prompts>discarded</prompts></image>"
+    final = "<image><prompts>final</prompts></image>"
+    parsed = parse_reply(f"{draft}</think>Answer.{final}")
+    assert parsed["text"] == "Answer."
+    assert parsed["thinking"] == [draft]
+    assert [card["prompt"] for card in parsed["images"]] == ["final"]
+    assert history_text(f"{draft}</think>Answer.{final}") == f"Answer.{final}"
+
+
 def test_image_without_prompts_and_plain_chat() -> None:
     parsed = parse_reply("你想要什么风格？\n<image><size>800x600</size></image>")
     assert parsed["text"] == "你想要什么风格？"

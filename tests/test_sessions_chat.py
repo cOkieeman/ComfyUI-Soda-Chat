@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import pytest
@@ -59,6 +60,44 @@ def test_card_edits_are_used_by_next_turn_and_survive_an_older_stream(tmp_path: 
     assert "new smaller cat" in context
     assert "old cat" not in context
     assert "secret thought" not in context
+
+
+def test_legacy_draft_is_hidden_without_replacing_edits_or_reindexing(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    session = store.get_or_create("", "old session")
+    card = '<image><prompts>${"name":"Ann"}$</prompts></image>'
+    old = turn("paint", card * 3)
+    old["reply"] = f"<think>{card}</think>Final:{card}{card}"
+    original = old["parsed"]["images"]
+    original[0].update(prompt="draft edit", edited=True)
+    original[1].update(prompt="kept edit", edited=True)
+    store.append(session, old)
+    session_id = session["id"]
+    path = tmp_path / "sessions" / f"{session_id}.json"
+    before = path.read_bytes()
+    for _ in range(2):
+        loaded = store.get(session_id)
+        parsed = loaded["turns"][0]["parsed"]
+        assert parsed["images"] == original[1:]
+        assert parsed["text"] == "Final:"
+        assert "draft edit" not in context_text(loaded, 1)
+    assert path.read_bytes() == before
+    store.update_prompt(session_id, "t1", original[2]["index"], "last edited")
+    saved = json.loads(path.read_bytes())["turns"][0]["parsed"]["images"]
+    assert [image["prompt"] for image in saved] == ["draft edit", "kept edit", "last edited"]
+    assert [image["prompt"] for image in store.get(session_id)["turns"][0]["parsed"]["images"]] == [
+        "kept edit", "last edited",
+    ]
+
+
+def test_unrecognized_snapshot_keeps_its_cards(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    session = store.get_or_create("", "old session")
+    draft, final = "<image><prompt>draft</prompt></image>", "<image><prompt>final</prompt></image>"
+    old = turn("paint", final + draft)
+    old["reply"] = f"<think>{draft}</think>{final}"
+    store.append(session, old)
+    assert store.get(session["id"])["turns"][0]["parsed"] == old["parsed"]
 
 
 @pytest.mark.parametrize("index", [-1, 1, 99, True, "0"])
